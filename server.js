@@ -1,214 +1,112 @@
+require('dotenv').config();
 const express = require('express');
-const cors = require('cors');
-const fetch = require('node-fetch');
+const cors    = require('cors');
+const fetch   = require('node-fetch');
 
-const app = express();
-const PORT = process.env.PORT || 3000;
+const app  = express();
+const PORT = process.env.PORT || 3001;
 
-// Clé API Mistral depuis les variables d'environnement Render
-const MISTRAL_KEY = process.env.MISTRAL_API_KEY || '';
-const MISTRAL_API = 'https://api.mistral.ai/v1/chat/completions';
-const MISTRAL_MODEL = process.env.MISTRAL_MODEL || 'mistral-large-latest';
-
-// CORS — autoriser GitHub Pages + localhost
-const allowedOrigins = [
-    'https://marcelaagbassi-create.github.io',
-    'http://localhost',
-    'http://127.0.0.1',
-    'null', // fichiers locaux
-];
-
+// ── CORS — large pour éviter les blocages GitHub Pages ────────────────────────
 app.use(cors({
-    origin: function(origin, callback) {
-        if (!origin || allowedOrigins.some(o => origin.startsWith(o))) {
-            callback(null, true);
-        } else {
-            callback(null, true); // permissif pour le dev
-        }
-    },
-    methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+  origin: (origin, callback) => {
+    // Autorise tout — la sécurité est gérée par la clé API côté serveur
+    // Tu peux restreindre plus tard si besoin
+    callback(null, true);
+  },
+  methods: ['POST', 'GET', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
 }));
 
-app.use(express.json({ limit: '10kb' }));
+// Répondre aux preflight OPTIONS
+app.options('*', cors());
 
-// ── Route santé ──
-app.get('/', (req, res) => {
-    res.json({
-        status: 'ok',
-        service: 'OtAkU+ AI Server',
-        model: MISTRAL_MODEL,
-        key_configured: !!MISTRAL_KEY,
-    });
-});
+app.use(express.json({ limit: '10mb' }));
 
-app.get('/health', (req, res) => {
-    res.json({ status: 'ok', timestamp: new Date().toISOString() });
-});
+// ── Health check ──────────────────────────────────────────────────────────────
+app.get('/', (req, res) => res.json({
+  status: 'online',
+  service: 'SOMA API Proxy — Mistral Large',
+  version: '1.0.0',
+  timestamp: new Date().toISOString(),
+}));
 
-// ── Route principale : proxy Mistral ──
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+
+// ── POST /api/chat ─────────────────────────────────────────────────────────────
 app.post('/api/chat', async (req, res) => {
-    if (!MISTRAL_KEY) {
-        return res.status(500).json({ error: 'Cle API Mistral non configuree sur le serveur.' });
-    }
+  const apiKey = process.env.MISTRAL_API_KEY;
 
-    const { messages, max_tokens, temperature, context } = req.body;
+  if (!apiKey) {
+    console.error('[SOMA] MISTRAL_API_KEY manquante !');
+    return res.status(500).json({ error: 'Clé API manquante sur le serveur.' });
+  }
 
-    if (!messages || !Array.isArray(messages)) {
-        return res.status(400).json({ error: 'messages requis (array)' });
-    }
+  const { messages, system, max_tokens, model } = req.body;
 
-    // Système OtAkU+
-    const systemPrompt = `Tu es un assistant expert en anime et manga pour l'application OtAkU+. ` +
-        `Tu connais parfaitement tous les animes, mangas, personnages, studios, saisons. ` +
-        `Tu recommandes des contenus, donnes des infos sur les series, fais des comparaisons. ` +
-        `Tu reponds toujours en francais, de facon concise et enthousiaste. ` +
-        `Quand tu recommandes un anime, donne le titre exact en japonais et en anglais. ` +
-        (context ? `Contexte utilisateur: ${context}` : '');
+  if (!messages || !Array.isArray(messages) || messages.length === 0) {
+    return res.status(400).json({ error: 'Paramètre "messages" invalide.' });
+  }
 
-    const fullMessages = [
-        { role: 'system', content: systemPrompt },
-        ...messages.slice(-10), // max 10 messages d'historique
-    ];
+  // Mistral : system message en premier dans le tableau
+  const mistralMessages = system
+    ? [{ role: 'system', content: system }, ...messages]
+    : messages;
 
+  console.log(`[SOMA] /api/chat — model: ${model || 'mistral-large-latest'}, messages: ${messages.length}`);
+
+  try {
+    const response = await fetch('https://api.mistral.ai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type':  'application/json',
+        'Authorization': `Bearer ${apiKey}`,
+        'Accept':        'application/json',
+      },
+      body: JSON.stringify({
+        model:      model      || 'mistral-large-latest',
+        max_tokens: max_tokens || 1024,
+        messages:   mistralMessages,
+      }),
+    });
+
+    const raw = await response.text();
+    console.log(`[SOMA] Mistral status: ${response.status}`);
+
+    let data;
     try {
-        const response = await fetch(MISTRAL_API, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${MISTRAL_KEY}`,
-            },
-            body: JSON.stringify({
-                model: MISTRAL_MODEL,
-                messages: fullMessages,
-                max_tokens: Math.min(max_tokens || 600, 1000),
-                temperature: temperature || 0.7,
-                safe_prompt: false,
-            }),
-        });
-
-        if (!response.ok) {
-            const err = await response.json().catch(() => ({}));
-            console.error('Mistral error:', response.status, err);
-            return res.status(response.status).json({
-                error: err.message || `Erreur Mistral ${response.status}`,
-            });
-        }
-
-        const data = await response.json();
-        const answer = data.choices?.[0]?.message?.content || 'Pas de reponse.';
-
-        res.json({
-            answer,
-            model: data.model,
-            usage: data.usage,
-        });
-
-    } catch (err) {
-        console.error('Server error:', err);
-        res.status(500).json({ error: 'Erreur serveur: ' + err.message });
+      data = JSON.parse(raw);
+    } catch {
+      console.error('[SOMA] Réponse Mistral non-JSON:', raw.slice(0, 200));
+      return res.status(500).json({ error: 'Réponse invalide de Mistral AI.' });
     }
+
+    if (!response.ok) {
+      console.error('[SOMA] Erreur Mistral:', data);
+      return res.status(response.status).json({
+        error: data.message || data.error?.message || `Erreur Mistral (${response.status})`
+      });
+    }
+
+    const text = data.choices?.[0]?.message?.content;
+    if (!text) {
+      console.error('[SOMA] Pas de contenu dans la réponse:', data);
+      return res.status(500).json({ error: 'Réponse vide de Mistral AI.' });
+    }
+
+    // Retourne le format normalisé attendu par index.html
+    res.json({ content: [{ type: 'text', text }] });
+
+  } catch (err) {
+    console.error('[SOMA] Erreur fetch Mistral:', err.message);
+    res.status(500).json({ error: `Erreur serveur: ${err.message}` });
+  }
 });
 
-// ── Route recommandations ──
-app.post('/api/recommend', async (req, res) => {
-    if (!MISTRAL_KEY) {
-        return res.status(500).json({ error: 'Cle API non configuree.' });
-    }
+// ── 404 ───────────────────────────────────────────────────────────────────────
+app.use((req, res) => res.status(404).json({ error: 'Route introuvable' }));
 
-    const { history, favorites, genre } = req.body;
-
-    const prompt = `En te basant sur ces informations utilisateur:` +
-        (history?.length ? ` Animes regardes: ${history.join(', ')}.` : '') +
-        (favorites?.length ? ` Favoris: ${favorites.join(', ')}.` : '') +
-        (genre ? ` Genre prefere: ${genre}.` : '') +
-        ` Recommande 5 animes avec titre, genre, et une phrase de description. ` +
-        `Format: JSON avec tableau "recommendations" contenant {title, genre, description, score}.`;
-
-    try {
-        const response = await fetch(MISTRAL_API, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${MISTRAL_KEY}`,
-            },
-            body: JSON.stringify({
-                model: MISTRAL_MODEL,
-                messages: [
-                    { role: 'system', content: 'Tu es un expert anime. Reponds uniquement en JSON valide.' },
-                    { role: 'user', content: prompt },
-                ],
-                max_tokens: 800,
-                temperature: 0.6,
-            }),
-        });
-
-        const data = await response.json();
-        const raw = data.choices?.[0]?.message?.content || '{}';
-
-        // Parser le JSON de la réponse
-        let parsed;
-        try {
-            const jsonMatch = raw.match(/\{[\s\S]*\}/);
-            parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : { recommendations: [] };
-        } catch {
-            parsed = { recommendations: [], raw };
-        }
-
-        res.json(parsed);
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// ── Route quiz ──
-app.post('/api/quiz', async (req, res) => {
-    if (!MISTRAL_KEY) {
-        return res.status(500).json({ error: 'Cle API non configuree.' });
-    }
-
-    const { anime, difficulty } = req.body;
-
-    const prompt = `Cree 5 questions de quiz sur ${anime || 'les animes populaires'} ` +
-        `(difficulte: ${difficulty || 'moyen'}). ` +
-        `Format JSON: {"questions": [{"question": "...", "options": ["A","B","C","D"], "correct": 0, "explanation": "..."}]}`;
-
-    try {
-        const response = await fetch(MISTRAL_API, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${MISTRAL_KEY}`,
-            },
-            body: JSON.stringify({
-                model: MISTRAL_MODEL,
-                messages: [
-                    { role: 'system', content: 'Expert anime. Reponds uniquement en JSON valide.' },
-                    { role: 'user', content: prompt },
-                ],
-                max_tokens: 1000,
-                temperature: 0.5,
-            }),
-        });
-
-        const data = await response.json();
-        const raw = data.choices?.[0]?.message?.content || '{}';
-
-        let parsed;
-        try {
-            const jsonMatch = raw.match(/\{[\s\S]*\}/);
-            parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : { questions: [] };
-        } catch {
-            parsed = { questions: [], raw };
-        }
-
-        res.json(parsed);
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
+// ── Start ─────────────────────────────────────────────────────────────────────
 app.listen(PORT, () => {
-    console.log(`OtAkU+ AI Server running on port ${PORT}`);
-    console.log(`Mistral key: ${MISTRAL_KEY ? 'configuree ✅' : 'MANQUANTE ❌'}`);
+  console.log(`✦ SOMA Server → http://localhost:${PORT}`);
+  console.log(`  Mistral API : ${process.env.MISTRAL_API_KEY ? '✓ chargée' : '✗ MANQUANTE !!!'}`);
 });
